@@ -9,11 +9,28 @@ pub enum Block {
     UnorderedList { items: Vec<ListItem> },
     OrderedList { items: Vec<ListItem>, start: usize },
     HorizontalRule,
+    Table {
+        headers: Vec<TableCell>,
+        alignments: Vec<Alignment>,
+        rows: Vec<Vec<TableCell>>,
+    },
 }
 
 #[derive(Debug, Clone)]
 pub struct ListItem {
     pub content: Vec<Inline>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TableCell {
+    pub content: Vec<Inline>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Alignment {
+    Left,
+    Center,
+    Right,
 }
 
 #[derive(Debug, Clone)]
@@ -74,6 +91,14 @@ fn parse_blocks(lines: &[&str]) -> Vec<Block> {
         // Try blockquote
         if line.trim_start().starts_with('>') {
             let (block, consumed) = parse_blockquote(&lines[i..]);
+            blocks.push(block);
+            i += consumed;
+            continue;
+        }
+
+        // Try table (requires lookahead for separator row)
+        if is_table_line(line) && i + 1 < lines.len() && is_table_separator(lines[i + 1]) {
+            let (block, consumed) = parse_table(&lines[i..]);
             blocks.push(block);
             i += consumed;
             continue;
@@ -224,6 +249,69 @@ fn is_ordered_list_item(line: &str) -> bool {
     chars.next() == Some('.') && chars.next() == Some(' ')
 }
 
+fn is_table_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.contains('|') && trimmed.chars().filter(|&c| c == '|').count() >= 2
+}
+
+fn is_table_separator(line: &str) -> bool {
+    let trimmed = line.trim();
+    if !trimmed.contains('|') {
+        return false;
+    }
+
+    // Split by pipes and check each segment
+    let segments: Vec<&str> = trimmed.split('|').collect();
+    if segments.len() < 3 {
+        // Need at least |---|---| which splits into ["", "---", "---", ""]
+        return false;
+    }
+
+    // Each non-empty segment must be dashes with optional colons
+    segments
+        .iter()
+        .filter(|s| !s.is_empty())
+        .all(|s| {
+            let cleaned = s.trim();
+            if cleaned.is_empty() {
+                return false;
+            }
+            // Check if it's dashes with optional leading/trailing colons
+            let mut chars = cleaned.chars();
+            let first = chars.next();
+
+            // Build the core (without potential colons)
+            let mut core = String::new();
+            let mut has_trailing_colon = false;
+
+            if first == Some(':') {
+                // Has leading colon, rest goes to core
+                for ch in chars {
+                    if ch == ':' {
+                        has_trailing_colon = true;
+                    } else {
+                        core.push(ch);
+                    }
+                }
+            } else {
+                // No leading colon
+                if let Some(ch) = first {
+                    core.push(ch);
+                }
+                for ch in chars {
+                    if ch == ':' {
+                        has_trailing_colon = true;
+                    } else if !has_trailing_colon {
+                        core.push(ch);
+                    }
+                }
+            }
+
+            // Core must be all dashes and whitespace
+            !core.is_empty() && core.chars().all(|c| c == '-' || c.is_whitespace())
+        })
+}
+
 fn parse_unordered_list(lines: &[&str]) -> (Block, usize) {
     let mut items = Vec::new();
     let mut i = 0;
@@ -283,6 +371,131 @@ fn parse_ordered_list(lines: &[&str]) -> (Block, usize) {
     }
 
     (Block::OrderedList { items, start }, i)
+}
+
+fn parse_table(lines: &[&str]) -> (Block, usize) {
+    if lines.len() < 3 {
+        // Fallback - shouldn't happen if detection is correct
+        return parse_paragraph(lines);
+    }
+
+    // Parse header row
+    let header_line = lines[0];
+    let headers = parse_table_row(header_line);
+    let num_columns = headers.len();
+
+    // Parse separator and extract alignments
+    let separator_line = lines[1];
+    let alignments = parse_alignments(separator_line, num_columns);
+
+    // Parse data rows
+    let mut rows = Vec::new();
+    let mut i = 2;
+
+    while i < lines.len() {
+        let line = lines[i];
+
+        // Stop at empty line or non-table line
+        if line.trim().is_empty() || !is_table_line(line) {
+            break;
+        }
+
+        let row_cells = parse_table_row(line);
+        rows.push(row_cells);
+        i += 1;
+    }
+
+    (
+        Block::Table {
+            headers,
+            alignments,
+            rows,
+        },
+        i,
+    )
+}
+
+fn parse_table_row(line: &str) -> Vec<TableCell> {
+    let trimmed = line.trim();
+
+    // Remove leading and trailing pipes if present
+    let content = trimmed
+        .strip_prefix('|')
+        .unwrap_or(trimmed)
+        .strip_suffix('|')
+        .unwrap_or(trimmed);
+
+    // Split by unescaped pipes
+    let mut cells = Vec::new();
+    let mut current_cell = String::new();
+    let chars: Vec<char> = content.chars().collect();
+    let mut i = 0;
+
+    while i < chars.len() {
+        if chars[i] == '\\' && i + 1 < chars.len() && chars[i + 1] == '|' {
+            // Escaped pipe
+            current_cell.push('|');
+            i += 2;
+        } else if chars[i] == '|' {
+            // Cell boundary
+            let cell_content = parse_inline(current_cell.trim());
+            cells.push(TableCell {
+                content: cell_content,
+            });
+            current_cell.clear();
+            i += 1;
+        } else {
+            current_cell.push(chars[i]);
+            i += 1;
+        }
+    }
+
+    // Don't forget last cell
+    if !current_cell.is_empty() || !cells.is_empty() {
+        let cell_content = parse_inline(current_cell.trim());
+        cells.push(TableCell {
+            content: cell_content,
+        });
+    }
+
+    cells
+}
+
+fn parse_alignments(line: &str, num_columns: usize) -> Vec<Alignment> {
+    let trimmed = line.trim();
+    let content = trimmed
+        .strip_prefix('|')
+        .unwrap_or(trimmed)
+        .strip_suffix('|')
+        .unwrap_or(trimmed);
+
+    let segments: Vec<&str> = content.split('|').collect();
+    let mut alignments = Vec::new();
+
+    for segment in segments.iter() {
+        let s = segment.trim();
+        if s.is_empty() {
+            continue;
+        }
+
+        let has_left_colon = s.starts_with(':');
+        let has_right_colon = s.ends_with(':');
+
+        let alignment = match (has_left_colon, has_right_colon) {
+            (true, true) => Alignment::Center,
+            (false, true) => Alignment::Right,
+            _ => Alignment::Left, // Default and explicit left
+        };
+
+        alignments.push(alignment);
+    }
+
+    // Pad with Left alignment if needed
+    while alignments.len() < num_columns {
+        alignments.push(Alignment::Left);
+    }
+
+    alignments
 }
 
 fn parse_paragraph(lines: &[&str]) -> (Block, usize) {
